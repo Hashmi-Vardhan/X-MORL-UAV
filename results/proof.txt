@@ -1,0 +1,6 @@
+UNSAT  slab sign 1
+UNSAT  slab sign -1
+UNSAT  parallel outside excludes contact
+UNSAT  disjoint slab intervals exclude any swept contact
+UNSAT  convex flight bounds
+UNSAT  guard chooses a safe segment given a safe current point

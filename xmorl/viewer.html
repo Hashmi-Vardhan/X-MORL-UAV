@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en"><meta charset="utf-8"><title>Flight Lab  /  X-MORL</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#08141f;color:#e7f2f4;font:15px system-ui;display:grid;min-height:100vh;place-items:center}
+main{width:min(100vw,1540px)}canvas{display:block;width:100%;aspect-ratio:16/10}nav{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:1em 2.4%;border-top:1px solid #294152}
+button,select{font:inherit;color:#eff7f9;background:#173043;border:1px solid #335263;border-radius:7px;padding:8px 12px;cursor:pointer}button:hover,select:hover{background:#21455b}input{flex:1;min-width:100px;accent-color:#55e2cf}#play{background:#6de7d3;color:#05252d;font-weight:bold;min-width:88px}
+details{margin:0 2.5% 1em;color:#adc3ce;line-height:1.55}summary{cursor:pointer;color:white}
+</style>
+<main><canvas width="1440" height="900" aria-label="Interactive flight record with 3D city, sensor gates, command attribution and mission priorities"></canvas>
+<nav><button id="play">Pause</button><button id="prev" aria-label="Previous decision">−1</button><button id="next" aria-label="Next decision">+1</button><input type="range" id="slide" min="0" max="1" step=".0001" value="0" aria-label="Flight position"><select id="choice" aria-label="Select recorded flight"></select><select id="speed" aria-label="Playback rate"><option>0.5×</option><option selected>1×</option><option>2×</option><option>4×</option></select><button id="view">Top view</button></nav>
+<details><summary>Reading this flight</summary><p>Each decision covers 0.5 s. Scrub the record or use the left and right arrows to step. Space toggles playback. The marker is enlarged, the trail is drawn through buildings for legibility, and the wind streaks illustrate the local reading. The dotted line is the planner route. Aircraft position is interpolated along the logged segment.</p>
+<p>Gate is the sensor group's neural weight. Impact is the magnitude of the group's exact Shapley vector in the proposed velocity correction, using a zero-input reference. The map and tracker stay fixed. The largest contribution need not have the largest gate. Reward weights show the current optimization trade-off. Battery is a model proxy. The amber indicator means the guard changed a command. The display includes only simulated flights.</p></details></main>
+<script>
+const runs=/*LOGS*/[];
+const $=id=>document.getElementById(id),cv=document.querySelector('canvas'),c=cv.getContext('2d');
+const W=1440,H=900,mint='#67f1ce',gold='#ffbb70',white='#f1f7fa',muted='#9fb8c7',sky='#79c3ff',ink='#0d2636';
+let f=0,play=true,overhead=false,time=0,stamp=0;
+const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x)),mix=(a,b,u)=>a+(b-a)*u,lerp=(a,b,u)=>a.map((v,i)=>mix(v,b[i],u));
+const text=(s,x,y,size=18,color=white,bold=500,align='left',font='Liberation Sans,Arial,sans-serif')=>{c.fillStyle=color;c.textAlign=align;c.font=bold+' '+size+'px '+font;c.fillText(s,x,y)};
+const mono=(s,x,y,size=16,color=muted,align='left')=>text(s,x,y,size,color,500,align,'DejaVu Sans Mono,monospace');
+function rect(x,y,w,h,color,r=0){c.beginPath();c.roundRect(x,y,w,h,r);c.fillStyle=color;c.fill()}
+function line(points,color,w=1,dash=[]){c.beginPath();points.forEach(([x,y],i)=>i?c.lineTo(x,y):c.moveTo(x,y));c.strokeStyle=color;c.lineWidth=w;c.setLineDash(dash);c.stroke();c.setLineDash([])}
+function poly(pts,col,stroke=null,width=1){c.beginPath();pts.forEach(([x,y],i)=>i?c.lineTo(x,y):c.moveTo(x,y));c.closePath();c.fillStyle=col;c.fill();if(stroke){c.strokeStyle=stroke;c.lineWidth=width;c.stroke()}}
+function circle(x,y,r,color,w=0,ry=r){c.beginPath();c.ellipse(x,y,r,ry,0,0,Math.PI*2);if(w){c.strokeStyle=color;c.lineWidth=w;c.stroke()}else{c.fillStyle=color;c.fill()}}
+function glow(col,n){c.shadowBlur=n;c.shadowColor=col}
+const names=['Route','Motion','Obstacles','Wind','Link'],targets=['Progress','Clearance','Energy','Stability','Coverage'],colors=['#2772a5','#6d79ca','#e58c42','#078674','#9672ae'];
+function city(log,d,p,idx,t,pan){
+ c.save();c.beginPath();c.rect(0,78,967,640);c.clip();
+ let bg=c.createRadialGradient(450,355,10,450,355,630);bg.addColorStop(0,'#1b4155');bg.addColorStop(1,'#0c1e30');rect(0,78,967,640,bg);
+ let angle=overhead?0:-.43+.16*Math.sin(t*.145+.4),cs=Math.cos(angle),sn=Math.sin(angle);
+ let scale=overhead?7.6:7.65,sy=overhead?1:.53,sz=Math.sqrt(1-sy*sy),ox=483,oy=overhead?414:489;
+ const P=([x,y,z])=>[ox+scale*((x-48)*cs+y*sn),oy+scale*((x-48)*sn*sy-y*cs*sy-z*sz)];
+ const seg=(pts,col,w=1,a=[])=>line(pts.map(P),col,w,a),face=(pts,col,b=null,v=1)=>poly(pts.map(P),col,b,v);
+ for(let i=-80;i<=160;i+=4)seg([[i,-110,0],[i,110,0]],i%16?'#203e50':'#294e60',.8);
+ for(let j=-108;j<=108;j+=4)seg([[-80,j,0],[160,j,0]],j%16?'#203e50':'#294e60',.8);
+ for(let i=0;i<7;i++){
+ let x=16*i;seg([[x,-38,0],[x,38,0]],'#122835',17);seg([[x,-38,0],[x,38,0]],'#618093',.8,[6,8])}
+ for(let y=-28;y<=28;y+=14){seg([[-8,y,0],[104,y,0]],'#132c3d',13);seg([[-8,y,0],[104,y,0]],'#7591a3',.7,[6,8])}
+ seg([[-6,-38,0],[102,-38,0],[102,38,0],[-6,38,0],[-6,-38,0]],'#47768b',1,[3,6]);
+ const corners=(a,b,x,y,h)=>[[a,b,h],[x,b,h],[x,y,h],[a,y,h]];
+ const boxes=log.boxes.slice().sort((a,b)=>(b[1]-a[1])*cs-(b[0]-a[0])*sn);
+ for(let [a,b,_,x,y,h] of boxes){
+   face(corners(a+3,b-2,x+3,y-2,0),'#06131c60');
+   let front=[[a,b,0],[x,b,0],[x,b,h],[a,b,h]],side=[[a,b,0],[a,y,0],[a,y,h],[a,b,h]];
+   if(!overhead){
+   face(front,'#21445d','#50758a',.95);face(side,'#142f45','#41647c',.95);
+   for(let z=1.2;z<h-1;z+=2.25){
+      for(let i=0;i<5;i++){
+       let u=i/5+.035,v=u+.13;
+       let light=Math.sin(13*i+10*z+a*4)> .72;
+       seg([[mix(a,x,u),b,z],[mix(a,x,v),b,z]],light?'#e9c88b':'#356680',3.6);
+       seg([[a,mix(b,y,u),z],[a,mix(b,y,v),z]],Math.cos(21*i+z+x)>.87?'#a6d8e4':'#23465f',3.3)
+      }
+    }}
+   face(corners(a,b,x,y,h),'#51839c','#84aebf',1);
+   face(corners(a+.5,b+.5,x-.5,y-.5,h),'#3e6983','#315575');
+   face(corners(a+1.1,b+1,x-2,y-3,h),'#2c526a','#587e92');
+   for(let i=0;i<3;i++)seg([[a+1.5,b+1.5+i*.75,h],[x-2.5,b+1.5+i*.75,h]],'#638da3',1.3);
+   if(h>20){let q=P([x-.6,b+.6,h]);circle(...q,2.1,'#ff957e')}
+ }
+ for(let i=0;i<44;i++){
+   let z=5+i%20,x=(i*43.714+t*d.wind[0]*.25+1000)%126-15,y=(i*17.23+t*d.wind[1]*.3+900)%85-42;
+   seg([[x,y,z],[x+.8*d.wind[0],y+.8*d.wind[1],z+.8*d.wind[2]]],'#b3e2f44a',1.5);
+ }
+ let trail=log.points.slice(0,idx+1).map(a=>a.p).concat([p]);
+ seg(log.route,'#081926b0',4);seg(log.route,'#e4f2fa',1.8,[5,7]);
+ for(let q of log.route)circle(...P(q),3.1,'#fff');
+ for(let [q,n] of [[log.route[0],'A'],[log.route[6],'B']]){
+   let [x,y]=P(q);seg([q,[q[0],q[1],0]],'#e8f4f7',1.5,[3,3]);
+   circle(x,y,14,white,2,8);circle(x,y,8,white,1,4);
+   rect(x-14,y-47,28,26,'#e3eff0',6);text(n,x,y-28,17,ink,700,'center')
+ }
+ seg(trail,'#071f2f',7);glow(mint,10);seg(trail,mint,3.7);glow('transparent',0);
+ let [px,py]=P(p),col=d.shield?gold:mint;
+ if(!overhead){seg([p,[p[0],p[1],0]],col,1.3,[3,4]);circle(...P([p[0],p[1],0]),9,col,1.3,5)}
+ circle(px,py,30+Math.sin(t*6)*3,col+'b0',1.4);
+ let windEnd=P(p.map((v,i)=>v+d.wind[i]*1.85));
+ let theta=Math.atan2(windEnd[1]-py,windEnd[0]-px);
+ c.save();c.translate(px,py);c.rotate(theta);let length=Math.hypot(px-windEnd[0],py-windEnd[1])+24;
+ line([[24,0],[length,0]],gold,2);poly([[length,0],[length-9,-4],[length-9,4]],gold);c.restore();
+ // Scaled vehicle glyph with counter-rotating rotor pairs in the camera basis.
+ c.save();c.translate(px,py);c.scale(1,overhead?1:.74);c.rotate(angle-d.yaw);
+ for(let dx of [-14,14])for(let dy of [-14,14]){
+  line([[0,0],[dx,dy]],'#07141f',7);line([[0,0],[dx,dy]],'#c8e1e4',3);
+  circle(dx,dy,9,'#07141fc0');circle(dx,dy,9,col,1.6);
+  c.save();c.translate(dx,dy);c.rotate(t*23*Math.sign(dx*dy));line([[-8,0],[8,0]],'#f2fbff',2);c.restore()
+ }
+ rect(-12,-8,24,16,'#0b1d2b',5);rect(-10,-6,20,12,white,4);rect(6,-5,6,10,col,2);c.restore();
+ rect(22,96,372,39,'#091a2ceb',7);mono('MAP  '+log.sid+'  /  SEED  '+log.seed+'  /  '+(overhead?'PLAN':'3D VIEW'),36,121,16,white);
+ let label=d.shield?(Math.hypot(...d.vel)<.01?'GUARD  /  HOLD':'GUARD  /  BACKUP'):'POLICY ACCEPTED';
+ rect(714,96,231,39,'#091a2cec',7);circle(734,115,5,col);mono(label,752,121,16,col);
+ rect(22,660,923,45,'#0b1c2bee',8);
+ line([[42,683],[75,683]],mint,4);text('Flown path',85,689,17);
+ line([[205,683],[240,683]],white,2,[5,4]);text('A* route',251,689,17);
+ line([[363,683],[393,683]],gold,2);text('Local wind',404,689,17);
+ mono('A   DEPARTURE      B   GOAL',918,689,16,muted,'right');
+ c.restore()
+}
+function draw(run,sec,caption=null){
+ let log=runs[run],l=log.points.length,step=clamp(sec*2,0,l),i=Math.min(l-1,Math.floor(step)),d=log.points[i],p=lerp(d.p,d.end,step-i);
+ let lead=a=>a.indexOf(Math.max(...a)),a=lead(d.gate),b=lead(d.shap),o=lead(d.weight);
+ rect(0,0,W,H,'#081824');city(log,d,p,i,sec);
+ rect(967,78,473,640,'#eef4f2');
+ for(let j=0;j<3;j++)poly([[32+j*10,51],[46+j*10,26],[54+j*10,26],[40+j*10,51]],j==2?white:mint)
+ text('X-MORL',92,50,30,white,700);mono('URBAN UAV   /   FLIGHT LAB',262,49,18);
+ mono('SIMULATION   •   2 Hz',935,48,16,muted,'right');
+ mono('T + '+(step/2).toFixed(1).padStart(4,'0')+' s',994,49,20,mint);
+ mono('STEP  '+String(i+1).padStart(2,'0')+' / '+l,1406,49,17,white,'right');
+ const gray='#4a6372';
+ text('What shaped this step?',997,126,29,ink,700);
+ mono('SENSOR',998,168,15,gray);mono('GATE',1150,168,15,gray);mono('IMPACT  m/s',1284,168,15,gray);
+ for(let j=0;j<5;j++){
+   let y=204+j*40,cl=colors[j];
+   circle(1004,y-6,5,cl);text(names[j],1020,y,19,ink,j==a||j==b?700:500);
+   rect(1147,y-12,62,9,'#d4e1e1',4);rect(1147,y-12,62*d.gate[j],9,cl,4);
+   mono(Math.round(100*d.gate[j])+'%',1259,y,17,ink,'right');
+   rect(1284,y-12,63,9,'#d4e1e1',4);rect(1284,y-12,63*d.shap[j]/Math.max(2,...d.shap),9,cl,4);
+   mono(d.shap[j].toFixed(2),1410,y,17,ink,'right')
+ }
+ line([[997,390],[1410,390]],'#c4d4d4');
+ text('Reward weights',997,431,24,ink,700);
+ let offset=997;
+ d.weight.forEach((v,j)=>{rect(offset,453,v*412-2,13,colors[j],2);offset+=v*412});
+ for(let j=0;j<5;j++){
+   let y=498+Math.floor(j/2)*30,x=1000+218*(j%2);
+   circle(x+4,y-6,5,colors[j]);text(targets[j],x+18,y,17,ink,j==o?700:500);mono(Math.round(100*d.weight[j])+'%',x+181,y,16,gray,'right')
+ }
+ let over=d.shield,stop=step>=l;
+ rect(994,580,418,112,over?'#ffe6c4':'#d7e8e6',10);
+ text(stop?(log.success?'Goal reached':'Timeout at the safety boundary'):over?'Safety controller intervened':a==b?'Gate and impact agree':'Gate and impact differ',1013,613,20,ink,700);
+ text(over?'The policy proposed a blocked segment.':names[a]+' has the largest gate ('+(100*d.gate[a]).toFixed(1)+'%).',1013,646,17,ink);
+ text(over?(Math.hypot(...d.vel)<.01?'The fallback also failed. Position held.':'The backup followed the route instead.'):names[b]+' leads the correction ('+d.shap[b].toFixed(2)+' m/s).',1013,672,17,ink);
+ let vals=[['ALTITUDE',p[2].toFixed(1),'m'],['SPEED',Math.hypot(...d.vel).toFixed(1),'m/s'],['WIND',Math.hypot(...d.wind).toFixed(1),'m/s'],['CLEARANCE',d.clear.toFixed(1),'m'],['ENERGY LEFT',Math.max(0,100-100*d.energy/52).toFixed(0),'%']];
+ vals.forEach(([n,v,u],j)=>{let x=32+j*192;mono(n,x,759,15);text(v,x,807,33,j==2?gold:white,600);text(u,x+c.measureText(v).width+9,806,17,muted)});
+ mono('ALTITUDE HISTORY',993,757,15);
+ let coords=[log.points[0].p,...log.points.map(pt=>pt.end)].map((pt,k)=>[994+k*411/l,819-pt[2]*1.6]);
+ line(coords,'#385968',2);line([...coords.slice(0,i+1),[994+step*411/l,819-p[2]*1.6]],mint,3);circle(994+step*411/l,819-p[2]*1.6,5,mint);
+ rect(32,840,1373,4,'#2b4351',2);rect(32,840,1373*step/l,4,mint,2);
+ log.points.forEach((pt,k)=>{if(pt.shield)rect(32+1373*k/l,837,Math.max(3,1373/l),10,gold)});
+ if(caption)text(caption,32,881,19,white,600);
+ else mono('AMBER MARKS   /   SAFETY OVERRIDES',32,879,15,gold);
+ mono('GROUP SHAPLEY    •    32 COALITIONS',1405,879,15,muted,'right');
+}
+const len=()=>runs[f].points.length/2;
+runs.forEach((log,i)=>$('choice').add(new Option(log.sid+'  /  Seed '+log.seed+'  /  '+(log.success?'Arrival':'Timeout'),i)));
+function update(){draw(f,time);$('play').textContent=play?'Pause':'Play';$('slide').value=time/len()}
+function tick(now){if(play){time+=Math.min(.12,(now-(stamp||now))/1000)*parseFloat($('speed').value);if(time>=len()){time=len();play=false}update()}stamp=now;requestAnimationFrame(tick)}
+function jump(dir){play=false;time=clamp(Math.floor(time*2+1e-5)*.5+dir*.5,0,len());update()}
+$('play').onclick=()=>{if(time==len())time=0;play=!play;update()};
+$('prev').onclick=()=>jump(-1);$('next').onclick=()=>jump(1);
+$('choice').onchange=e=>{f=Number(e.target.value);time=0;play=true;update()};
+$('slide').oninput=e=>{play=false;time=len()*Number(e.target.value);update()};
+$('view').onclick=()=>{overhead=!overhead;$('view').textContent=overhead?'3D view':'Top view';update()};
+document.onkeydown=e=>{if(['INPUT','SELECT','BUTTON'].includes(e.target.tagName))return;if(e.code=='Space'){e.preventDefault();$('play').click()}else if(e.key=='ArrowRight')jump(1);else if(e.key=='ArrowLeft')jump(-1)};
+update();requestAnimationFrame(tick);
+</script></html>

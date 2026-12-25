@@ -1,0 +1,6 @@
+{
+  "name": "xmorl-flight-lab",
+  "private": true,
+  "scripts": {"movie": "bash render.sh"},
+  "dependencies": {"@napi-rs/canvas": "0.1.100"}
+}
